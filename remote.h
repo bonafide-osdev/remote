@@ -57,6 +57,8 @@ bool known_name_ok(const char *name);
 bool known_add(known_list *known, const machine *m);
 const machine *known_find(const known_list *known, const uint8_t id[ID_SIZE]); // NULL: it isn't there
 const machine *known_named(const known_list *known, const char *name);
+bool on_get(void);
+bool on_put(bool on);
 
 // ---- link.c: an encrypted connection, to someone who's proved which key they have ----
 
@@ -71,7 +73,8 @@ typedef struct {
 	const uint8_t *ours;
 	uint8_t id[ID_SIZE]; // whose key they have
 	bool allowed;
-	time_t until; // when to give up (0: never)
+	volatile time_t until; // when to give up (link_now's, or 0: never)
+	volatile bool stop; // give up now
 	mbedtls_ssl_config config;
 	mbedtls_ssl_context ssl;
 	pthread_mutex_t sending; // (whoever's sending what's in out)
@@ -80,6 +83,8 @@ typedef struct {
 } connection;
 
 #define HANDSHAKE_TIME 10 // seconds
+
+time_t link_now(void); // (seconds. It's never 0)
 
 // Prove who we are, and find out who they are. server: they connected to us. fd is closed if it fails
 bool link_start(connection *l, int fd, bool server, our_key *key, const known_list *known, const uint8_t *wanted);
@@ -100,5 +105,12 @@ void crypto_unlock(void);
 bool pair_number(connection *l, bool server, unsigned *number);
 // Tell them if our user said yes, and find out if theirs did. *port is ours, and then theirs
 bool pair_agree(connection *l, bool yes, unsigned *port);
+
+// ---- serve.c, show.c: (these are only for BFOS) ----
+
+// Wait for the others, until it's off. Returns main's result
+int serve(void);
+// Show another's windows here, until that's stopped
+int show(const char *name, const char *address);
 
 #endif

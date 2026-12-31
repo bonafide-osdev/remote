@@ -57,10 +57,11 @@ static bool get_directory(void){
 	return is_private(path, &s);
 }
 
-// Read all of one, with a 0 after it. Returns its length, 0: there isn't one, or -1
+// Read all of one, with a 0 after it (even if there isn't one). Returns its length, 0: there isn't one, or -1
 static int read_private(const char *name, char *to, size_t max){
 	char path[200];
 	struct stat s;
+	to[0] = '\0';
 	if(!get_directory() || !file_name(name, path, sizeof(path))){
 		return -1;
 	}
@@ -211,12 +212,7 @@ static bool read_id(const char *text, uint8_t id[ID_SIZE]){
 }
 
 // Each line is a name, its address, its port, and its key's id
-bool known_get(known_list *known){
-	static char text[FILE_MAX];
-	known->count = 0;
-	if(read_private("known", text, sizeof(text)) < 0){
-		return false;
-	}
+static bool read_known(known_list *known, char *text){
 	unsigned number = 0;
 	for(char *line = text, *next; *line != '\0'; line = next){
 		next = line + strcspn(line, "\n");
@@ -232,6 +228,28 @@ bool known_get(known_list *known){
 		known->machines[known->count++] = m;
 	}
 	return true;
+}
+
+bool known_get(known_list *known){
+	char *text = malloc(FILE_MAX); // (more than one thread can be doing this)
+	known->count = 0;
+	const bool ok = text != NULL && read_private("known", text, FILE_MAX) >= 0 && read_known(known, text);
+	free(text);
+	return ok;
+}
+
+// Is it remembered that we wait for the others ?
+bool on_get(void){
+	char nothing[8];
+	return read_private("on", nothing, sizeof(nothing)) > 0;
+}
+
+bool on_put(bool on){
+	char path[200];
+	if(on){
+		return write_private("on", "\n", 1);
+	}
+	return file_name("on", path, sizeof(path)) && (unlink(path) == 0 || errno == ENOENT || failed(path));
 }
 
 bool known_put(const known_list *known){

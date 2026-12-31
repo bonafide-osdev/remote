@@ -10,32 +10,37 @@
 // the network while they have that: what's come, and what's to go, is in memory
 
 #include <errno.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include <mbedtls/ssl.h>
 
 #include "remote.h"
 
-// Wait until there's something to do. false: it's been too long
-static bool wait_for(const connection *l, short events){
-	while(1){
-		struct pollfd p = { .fd = l->fd, .events = events };
-		const time_t now = time(NULL);
-		if(l->until != 0 && now >= l->until){
-			return false;
-		}
-		const int got = poll(&p, 1, (l->until != 0) ? (int)(l->until - now) * 1000 : -1);
-		if(got > 0){
-			return true;
-		}
-		if(got < 0 && errno != EINTR){
-			return false;
-		}
-	}
+#define WAIT_TURN 500 // (ms)
+
+time_t link_now(void){
+	struct timespec t = { 0, 0 };
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + 1; // (0 is never)
+}
+
+// Has it been too long ? (Another thread can change these, so nothing waits for longer than WAIT_TURN before it looks again)
+static bool over(const connection *l){
+	return l->stop || (l->until != 0 && link_now() >= l->until);
+}
+
+// (these say EAGAIN if there wasn't anything to do for that long)
+static bool set_turns(int fd){
+	const struct timeval turn = { .tv_usec = WAIT_TURN * 1000 };
+	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &turn, sizeof(turn)) == 0 && setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &turn, sizeof(turn)) == 0;
+}
+
+static bool try_again(ssize_t got){
+	return got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
 }
 
 static pthread_mutex_t crypto = PTHREAD_MUTEX_INITIALIZER;
@@ -89,15 +94,10 @@ static bool flush(connection *l, bool reader){
 		if(size == 0){
 			break;
 		}
-		if(!reader && !wait_for(l, POLLOUT)){
-			ok = false;
-			break;
-		}
-		const ssize_t sent = send(l->fd, some, size, MSG_NOSIGNAL | MSG_DONTWAIT);
+		const ssize_t sent = send(l->fd, some, size, MSG_NOSIGNAL | (reader ? MSG_DONTWAIT : 0));
 		if(sent <= 0){
-			const bool full = (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-			ok = full;
-			if(full && !reader){
+			ok = try_again(sent) && !over(l);
+			if(ok && !reader){
 				continue;
 			}
 			break;
@@ -115,7 +115,10 @@ static bool flush(connection *l, bool reader){
 // Get some more. (Only one thread reads, and all of what was there has been used)
 static bool fill(connection *l){
 	uint8_t some[LINK_IN / 4];
-	const ssize_t got = wait_for(l, POLLIN) ? recv(l->fd, some, sizeof(some), 0) : -1;
+	ssize_t got;
+	do{
+		got = recv(l->fd, some, sizeof(some), 0);
+	}while(try_again(got) && !over(l));
 	if(got <= 0){
 		return false;
 	}
@@ -160,12 +163,13 @@ bool link_start(connection *l, int fd, bool server, our_key *key, const known_li
 	l->known = known;
 	l->wanted = wanted;
 	l->ours = key->id;
-	l->until = time(NULL) + HANDSHAKE_TIME;
+	l->until = link_now() + HANDSHAKE_TIME;
 	pthread_mutex_init(&l->sending, NULL);
 	crypto_lock();
 	mbedtls_ssl_config_init(&l->config);
 	mbedtls_ssl_init(&l->ssl);
-	int status = mbedtls_ssl_config_defaults(&l->config, server ? MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+	int status = set_turns(fd) ? 0 : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+	const int defaults = mbedtls_ssl_config_defaults(&l->config, server ? MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
 		MBEDTLS_SSL_PRESET_DEFAULT);
 	mbedtls_ssl_conf_min_tls_version(&l->config, MBEDTLS_SSL_VERSION_TLS1_3);
 	mbedtls_ssl_conf_max_tls_version(&l->config, MBEDTLS_SSL_VERSION_TLS1_3);
@@ -178,6 +182,9 @@ bool link_start(connection *l, int fd, bool server, our_key *key, const known_li
 		mbedtls_ssl_conf_new_session_tickets(&l->config, 0); // (everyone proves it each time)
 	}
 #endif
+	if(status == 0){
+		status = defaults;
+	}
 	if(status == 0){
 		status = mbedtls_ssl_conf_own_cert(&l->config, &key->certificate, &key->pk);
 	}
@@ -209,7 +216,8 @@ bool link_start(connection *l, int fd, bool server, our_key *key, const known_li
 }
 
 void link_end(connection *l){
-	l->until = time(NULL) + 1;
+	l->stop = false;
+	l->until = link_now() + 1;
 	crypto_lock();
 	if(mbedtls_ssl_is_handshake_over(&l->ssl)){
 		mbedtls_ssl_close_notify(&l->ssl);

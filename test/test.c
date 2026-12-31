@@ -120,7 +120,7 @@ static int talk(int fd, const void *data){
 		return 1;
 	}
 	// (someone in between can always make it wait)
-	l.until = time(NULL) + 8;
+	l.until = link_now() + 8;
 	uint8_t *got = malloc(LOTS), *right = malloc(LOTS);
 	void *arg[2] = { &l, (void *)d }, *wrote = NULL;
 	pthread_t thread;

@@ -1,6 +1,6 @@
 //              ---- keys.c ----
 // this source code (making up part of remote)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Our key, and the list of those that we accept. They're files that only their owner can use: if others could read the key
@@ -165,12 +165,28 @@ static bool make_certificate(our_key *key){
 	return ok;
 }
 
+// A processor without random numbers of its own (rdrand) has them made from when devices interrupt, which can take a while
+#define RANDOM_WAIT 120 // (seconds)
+static bool start_crypto(void){
+	for(int waited = 0; psa_crypto_init() != PSA_SUCCESS; waited++){
+		if(waited == RANDOM_WAIT){
+			printf("remote: there still aren't enough random numbers to make keys with\n");
+			return false;
+		}
+		if(waited == 0){
+			printf("remote: waiting for enough random numbers. (Typing, the network and disks all help)\n");
+			fflush(stdout);
+		}
+		sleep(1);
+	}
+	return true;
+}
+
 bool key_get(our_key *key){
 	static char text[FILE_MAX];
 	mbedtls_pk_init(&key->pk);
 	mbedtls_x509_crt_init(&key->certificate);
-	if(psa_crypto_init() != PSA_SUCCESS){
-		printf("remote: there are no random numbers. (The processor has to have rdrand)\n");
+	if(!start_crypto()){
 		return false;
 	}
 	const int length = read_private("key", text, sizeof(text));
